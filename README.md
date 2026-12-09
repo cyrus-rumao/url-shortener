@@ -1,924 +1,472 @@
-# Distributed URL Shortener
+# redirect.ly — Distributed URL Shortener
 
-A production-oriented URL shortening system built to explore how a seemingly simple application evolves into a **distributed, highly scalable backend system**.
+A scalable URL shortening platform built to demonstrate layered backend design, cache-aside caching, stateless authentication, containerised deployment, and observability.
 
-The core problem is simple:
-
-> Convert a long URL into a short URL and redirect users back to the original destination.
-
-The interesting part is what happens when the system has to handle **millions of URLs, billions of redirects, high read traffic, concurrent requests, failures, analytics, and horizontal scaling**.
-
-This project focuses on solving those problems using real distributed-systems concepts.
+Supports custom short URLs, anonymous and authenticated link creation, per-user link management, and fast Redis-backed redirection. Deployed on AWS EC2 behind Nginx, with Prometheus and Grafana for monitoring.
 
 ---
 
-## What This Project Is About
+## Table of Contents
 
-A basic URL shortener can be implemented with:
-
-```text
-Request → Database → Response
-```
-
-That works perfectly well at small scale.
-
-But imagine the system receives:
-
-* Millions of URLs
-* Billions of redirects
-* Thousands of requests per second
-* Sudden traffic spikes
-* Large amounts of analytics data
-* Multiple API instances
-* Database failures
-* Cache failures
-* Duplicate requests
-* Concurrent URL creation
-
-At that point, the problem is no longer simply:
-
-> "How do I shorten a URL?"
-
-It becomes:
-
-> **"How do I design a system that can reliably resolve URLs at massive scale while keeping latency low?"**
-
-That is the problem this project explores.
+- [System Architecture](#system-architecture)
+- [Tech Stack](#tech-stack)
+- [Project Structure](#project-structure)
+- [Design Decisions](#design-decisions)
+- [Data Model](#data-model)
+- [API Reference](#api-reference)
+- [Getting Started](#getting-started)
+- [How to Verify It's Working](#how-to-verify-its-working)
+- [Key Design Problems Solved](#key-design-problems-solved)
+- [Known Limitations and Future Work](#known-limitations-and-future-work)
 
 ---
 
-# Core Distributed Systems Concepts
+## System Architecture
 
-## 1. Read-Heavy System Design
-
-URL shorteners are naturally **read-heavy systems**.
-
-Creating a short URL might happen once:
-
-```text
-POST /urls
+```
+                         Browser
+                            │
+                            ▼
+                    Nginx (reverse proxy)
+                  ┌─────────┴──────────┐
+                  ▼                    ▼
+        React Frontend (Vite)    Express API (Node.js + TS)
+                                       │
+                 ┌─────────────────────┼─────────────────────┐
+                 ▼                     ▼                     ▼
+        Auth Middleware          Redis (cache)          Prometheus
+        (JWT, HTTP-only          url:slug:<slug>        (scrapes /metrics)
+         cookies)                      │                     │
+                                       │ miss                ▼
+                                       ▼                  Grafana
+                                  PostgreSQL            (dashboards)
+                                (via Prisma ORM)
+                              users, urls (source of truth)
 ```
 
-But the resulting URL could be accessed thousands or millions of times:
+**Redirect path (hot path):**
 
-```text
-GET /abc123
 ```
-
-Therefore, optimizing the redirect path is much more important than optimizing URL creation.
-
-The system is designed around this asymmetry.
-
-```text
-URL Creation
-
-Low frequency
-     ↓
-Database
-
-
-URL Redirect
-
-Extremely high frequency
-     ↓
-Cache
-     ↓
-Database only when necessary
-```
-
-This introduces the first major design principle:
-
-> **Optimize the hot path rather than treating every operation equally.**
-
----
-
-# 2. Redis Caching
-
-The redirect path should not query PostgreSQL for every request.
-
-Instead, frequently accessed URLs are cached in Redis.
-
-```text
-GET /abc123
+GET /api/urls/:slug
       │
       ▼
-    Redis
+Redis lookup ──hit──▶ 302 redirect to original URL
       │
-   ┌──┴──┐
-   │     │
-  HIT   MISS
-   │     │
-   ▼     ▼
-Redirect PostgreSQL
-           │
-           ▼
-         Redis
-```
-
-This is the **cache-aside pattern**.
-
-The cache significantly reduces:
-
-* Database load
-* Network round trips
-* Query execution
-* Redirect latency
-
-The project also explores important caching questions:
-
-* What should be cached?
-* How long should it remain cached?
-* What happens when the cache misses?
-* What happens when Redis goes down?
-* How should stale data be handled?
-* What happens when millions of keys are cached?
-
-Caching is treated as a system-design problem rather than simply adding Redis because Redis exists.
-
----
-
-# 3. Cache Stampede
-
-Suppose a popular URL expires from the cache.
-
-Suddenly thousands of requests arrive:
-
-```text
-Request 1 ──┐
-Request 2 ──┤
-Request 3 ──┤
-Request 4 ──┼──► Cache MISS ──► PostgreSQL
-Request 5 ──┤
-Request 6 ──┤
-Request N ──┘
-```
-
-Every request may attempt to query PostgreSQL simultaneously.
-
-This creates a **cache stampede**.
-
-The project provides an opportunity to explore techniques such as:
-
-* Request coalescing
-* Locks
-* TTL jitter
-* Background cache refresh
-* Single-flight patterns
-
-This is an example of how caching introduces its own distributed-system problems.
-
----
-
-# 4. Short URL Generation
-
-A short URL requires a unique identifier.
-
-For example:
-
-```text
-https://example.com/this/is/a/very/long/url
-```
-
-becomes:
-
-```text
-https://short.ly/aZ91xK
-```
-
-The identifier must be:
-
-* Unique
-* Short
-* Efficient to generate
-* Efficient to look up
-* Safe under concurrent requests
-* Scalable across multiple API instances
-
-A common approach is Base62 encoding:
-
-```text
-a-z
-A-Z
-0-9
-```
-
-For example:
-
-```text
-62^7 = 3,521,614,606,208
-```
-
-possible 7-character combinations.
-
-However, generating identifiers becomes more interesting when multiple servers are creating URLs simultaneously.
-
-This leads into concepts such as:
-
-* Collision handling
-* Database uniqueness constraints
-* Random ID generation
-* Sequential IDs
-* Distributed ID generation
-* Snowflake-style identifiers
-
----
-
-# 5. Concurrency
-
-Imagine two requests arrive at almost exactly the same time:
-
-```text
-Request A ──► Generate abc123
-Request B ──► Generate abc123
-```
-
-Without proper protection, both requests could attempt to create the same short URL.
-
-The system therefore relies on multiple layers of protection:
-
-```text
-Application Logic
-       ↓
-Unique Constraint
-       ↓
-Database
-```
-
-This demonstrates an important principle:
-
-> **Application-level checks alone are not sufficient for correctness under concurrency.**
-
-The database must enforce invariants that must never be violated.
-
----
-
-# 6. PostgreSQL as the Source of Truth
-
-PostgreSQL acts as the durable source of truth.
-
-Redis improves performance, but it should not become the authoritative storage system for permanent URL data.
-
-Conceptually:
-
-```text
-PostgreSQL
-    │
-    │ source of truth
-    ▼
-Persistent URL Data
-
-Redis
-    │
-    │ performance layer
-    ▼
-Frequently accessed URLs
-```
-
-This separation is important because caches can disappear.
-
-If Redis is deleted:
-
-```text
-Redis = empty
-```
-
-the application should still function.
-
-The database allows the cache to be rebuilt.
-
----
-
-# 7. Kafka and Event-Driven Architecture
-
-Redirecting a user and recording analytics are two different concerns.
-
-Consider:
-
-```text
-GET /abc123
-```
-
-The user needs the redirect immediately.
-
-But the system may also want to record:
-
-* Timestamp
-* IP address
-* User agent
-* Device
-* Browser
-* Geographic information
-* Referrer
-* Click count
-
-Doing all of this synchronously increases latency.
-
-Instead:
-
-```text
-User
- │
- ▼
-API
- │
- ├──────────────► Redirect
- │
- └──────────────► Kafka
-                       │
-                       ▼
-                   Consumers
-                       │
-                       ▼
-                   Analytics
-```
-
-The redirect does not need to wait for analytics processing.
-
-This introduces **asynchronous processing**.
-
----
-
-# 8. Why Kafka?
-
-Kafka allows the system to separate the producer of an event from the systems that consume it.
-
-For example:
-
-```text
-                 Kafka
-                   │
-       ┌───────────┼───────────┐
-       ▼           ▼           ▼
-   Analytics    Statistics   Audit
-   Consumer      Consumer     Consumer
-```
-
-The API does not need to know what every consumer does.
-
-A new consumer can be introduced later without modifying the redirect logic.
-
-This demonstrates:
-
-* Event-driven architecture
-* Loose coupling
-* Producer/consumer models
-* Consumer groups
-* Partitioning
-* Message ordering
-* At-least-once delivery
-* Idempotent processing
-
----
-
-# 9. At-Least-Once Delivery
-
-Distributed systems fail.
-
-A Kafka consumer might process an event successfully but crash before acknowledging it.
-
-The event may then be delivered again.
-
-```text
-Event
- │
- ▼
-Consumer
- │
- ├── Process
- │
- └── Crash
-      │
+     miss
       ▼
-Event delivered again
-```
-
-Therefore, analytics consumers should be designed to handle duplicate events.
-
-This introduces:
-
-> **Idempotency**
-
-Processing the same event twice should not incorrectly increase the final result twice.
-
-For example:
-
-```text
-Event ID: 78291
-```
-
-can be tracked so that duplicate processing is ignored.
-
-This is one of the more important real-world distributed-system concepts demonstrated by the project.
-
----
-
-# 10. Database Scaling
-
-Eventually, PostgreSQL can become a bottleneck.
-
-The project explores the progression from:
-
-```text
-Single PostgreSQL Instance
-```
-
-to:
-
-```text
-Primary
-  │
-  ├── Read Replica
-  ├── Read Replica
-  └── Read Replica
-```
-
-This introduces the difference between:
-
-* Vertical scaling
-* Horizontal scaling
-* Read replicas
-* Replication
-* Eventual consistency
-* Database bottlenecks
-
-The important question is not simply:
-
-> "Can PostgreSQL handle this?"
-
-It is:
-
-> **"Which workload should PostgreSQL handle, and which workload should be moved elsewhere?"**
-
----
-
-# 11. Horizontal Scaling
-
-A single API server eventually becomes a limitation.
-
-Instead:
-
-```text
-                Load Balancer
-                     │
-          ┌──────────┼──────────┐
-          ▼          ▼          ▼
-       Server 1   Server 2   Server 3
-          │          │          │
-          └──────────┼──────────┘
-                     │
-              Shared Services
-```
-
-Because the API is designed to be stateless, additional instances can be added as traffic increases.
-
-This introduces:
-
-* Load balancing
-* Stateless services
-* Horizontal scaling
-* Service discovery
-* Shared state
-* Failure isolation
-
----
-
-# 12. Stateless Architecture
-
-A server should not depend on memory stored inside one particular API instance.
-
-Bad:
-
-```text
-User → Server 1
-
-Session stored only in Server 1
-```
-
-If the next request goes to Server 2:
-
-```text
-User → Server 2
-
-Session does not exist
-```
-
-Instead, shared state belongs in systems such as:
-
-```text
-Redis
-PostgreSQL
-```
-
-while API instances remain replaceable.
-
-This makes horizontal scaling possible.
-
----
-
-# 13. Authentication and Token Management
-
-The system uses JWT-based authentication.
-
-The authentication architecture separates:
-
-```text
-Access Token
-    ↓
-Short-lived
-    ↓
-API authorization
-```
-
-and:
-
-```text
-Refresh Token
-    ↓
-Longer-lived
-    ↓
-Obtain new access token
-```
-
-Redis can be used for refresh-token management and revocation.
-
-This demonstrates the difference between:
-
-* Authentication
-* Authorization
-* Stateless access tokens
-* Stateful refresh-token management
-* Token expiration
-* Token revocation
-
----
-
-# 14. Rate Limiting
-
-Public URL shorteners are attractive targets for abuse.
-
-Without rate limiting:
-
-```text
-Attacker
-   │
-   ├── Request
-   ├── Request
-   ├── Request
-   ├── Request
-   ├── Request
-   └── ...
-```
-
-A distributed rate limiter can use Redis to coordinate limits across multiple API instances.
-
-For example:
-
-```text
-IP → Redis Counter
-```
-
-rather than keeping counters inside individual servers.
-
-This ensures:
-
-```text
-Server 1 ──┐
-Server 2 ──┼──► Shared Rate Limit
-Server 3 ──┘
+PostgreSQL lookup ──▶ write to Redis ──▶ 302 redirect to original URL
 ```
 
 ---
 
-# 15. Fault Tolerance
+## Tech Stack
 
-Distributed systems are interesting primarily because things fail.
-
-The project considers failures such as:
-
-```text
-Redis unavailable
-Kafka unavailable
-Database unavailable
-API instance crashes
-Network timeout
-Duplicate message
-Slow database query
-Cache corruption
-Traffic spike
-```
-
-The important question becomes:
-
-> **What should happen when a dependency fails?**
-
-For example, if Redis fails:
-
-```text
-Redis unavailable
-      │
-      ▼
-Fallback to PostgreSQL
-```
-
-The system may become slower, but it should ideally remain functional.
-
-This introduces the concept of **graceful degradation**.
+| Layer | Technology | Reason |
+|---|---|---|
+| Frontend | React, TypeScript, Vite, Tailwind CSS | Fast dev server and builds, typed components, utility-first styling. |
+| Backend | Node.js, Express, TypeScript | Lightweight HTTP layer with end-to-end type safety shared with the frontend. |
+| Primary DB | PostgreSQL + Prisma ORM | Relational source of truth. Unique constraints guarantee slug integrity; Prisma gives typed queries and migrations. |
+| Cache | Redis | Sub-millisecond slug lookups. Removes read load from PostgreSQL on redirects. |
+| Authentication | JWT, HTTP-only cookies | Stateless auth. Tokens are not readable from JavaScript, which reduces XSS token theft risk. |
+| Validation | Zod | Runtime schema validation at the API boundary, with types inferred from schemas. |
+| Reverse Proxy | Nginx | Single entry point. Routes traffic to frontend and backend. |
+| Containerisation | Docker, Docker Compose | Single command startup for the full stack. |
+| Monitoring | Prometheus, Grafana | Request counts, rates, and latency dashboards. |
+| Deployment | AWS EC2 | Cloud-hosted deployment of the Docker Compose stack. |
 
 ---
 
-# 16. Observability
+## Project Structure
 
-A distributed system cannot be operated reliably by guessing.
+> Adjust folder names to match your repository if they differ.
 
-The project uses Prometheus metrics to observe system behavior.
-
-Examples:
-
-```text
-Request rate
-Request latency
-Error rate
-Cache hit ratio
-Cache miss ratio
-Database latency
-Kafka throughput
-Consumer lag
-Redirect volume
 ```
-
-One particularly useful metric is:
-
-```text
-Cache Hit Ratio
+url-shortner/
+│
+├── docker-compose.yml          # Full stack definition
+├── .env.example                # Environment variable template
+├── nginx/
+│   └── nginx.conf              # Reverse proxy routing
+├── monitoring/
+│   ├── prometheus.yml          # Scrape config
+│   └── grafana/                # Dashboards and datasources
+│
+├── backend/
+│   ├── prisma/
+│   │   ├── schema.prisma       # User and Url models
+│   │   └── migrations/
+│   ├── src/
+│   │   ├── routes/             # API endpoint definitions
+│   │   ├── controllers/        # HTTP request / response handling
+│   │   ├── services/           # Business logic
+│   │   ├── repositories/       # Database access via Prisma
+│   │   ├── middlewares/        # Auth and request processing
+│   │   ├── validations/        # Zod schemas
+│   │   ├── cache/              # Redis URL caching
+│   │   └── index.ts
+│   ├── Dockerfile
+│   └── package.json
+│
+└── frontend/
+    ├── src/
+    ├── Dockerfile
+    └── package.json
 ```
-
-For example:
-
-```text
-Cache Hits   = 950,000
-Cache Misses = 50,000
-
-Hit Ratio = 95%
-```
-
-This tells us whether Redis is actually reducing database traffic.
 
 ---
 
-# 17. CAP Theorem
+## Design Decisions
 
-The project also provides a practical context for understanding the **CAP theorem**.
+### 1. Layered Backend Architecture
 
-In a distributed system, network partitions can occur.
+Requests flow through **Routes → Controllers → Services → Repositories**, with middlewares and validators applied at the edges.
 
-The system must reason about:
+- **Routes** only map endpoints to controllers.
+- **Controllers** translate HTTP into service calls and service results into responses.
+- **Services** hold business logic (slug generation, ownership checks, cache coordination) and know nothing about HTTP.
+- **Repositories** are the only layer that talks to Prisma.
 
-* Consistency
-* Availability
-* Partition tolerance
+This keeps each layer independently testable and means swapping the database layer or adding a new transport does not ripple through business logic.
 
-Different components can make different tradeoffs.
+### 2. Cache-Aside Pattern for Redirects
 
-For example:
+Redirects are the highest-traffic operation, and they are read-only lookups by slug, which makes them an ideal cache target. The application uses cache-aside:
 
-### URL Mapping
+1. Receive a slug.
+2. Check Redis.
+3. On a hit, redirect immediately.
+4. On a miss, query PostgreSQL.
+5. Populate Redis with the result.
+6. Redirect.
 
-Strong consistency is important.
+Redis key format: `url:slug:<slug>` (for example `url:slug:qbvlgkpm`).
 
-```text
-shortCode → correct URL
-```
+Cache-aside was chosen over write-through because the application owns the logic and a Redis failure degrades performance rather than correctness. PostgreSQL stays the source of truth.
 
-### Analytics
+### 3. PostgreSQL as Source of Truth, Redis as Optimisation
 
-Some delay or eventual consistency is acceptable.
+No data lives only in Redis. If the cache is flushed or restarted, the system keeps working and the cache warms up again from PostgreSQL on demand.
 
-```text
-Click happened
-     ↓
-Kafka
-     ↓
-Analytics
-     ↓
-Database
-```
+### 4. Unique Slug Constraint Enforced by the Database
 
-The analytics result does not necessarily need to be updated within the same millisecond as the redirect.
+Slug uniqueness is enforced with a unique constraint in PostgreSQL, not only in application code. Two concurrent requests that generate or request the same slug cannot both succeed, because the database rejects the second insert. The application handles that failure rather than relying on a check-then-insert race.
 
-This demonstrates that consistency requirements depend on the business operation.
+### 5. Nullable Owner: Anonymous and Authenticated Creation
 
----
+`Url.userId` is nullable. Anyone can create a short URL without signing up, while registered users get ownership and a management dashboard. Authentication on `POST /api/urls` is therefore **optional**: if a valid cookie is present, the URL is attached to that user, otherwise it is anonymous.
 
-# 18. Eventual Consistency
+### 6. JWT in HTTP-only Cookies
 
-Analytics data can be eventually consistent.
+Tokens are stored in HTTP-only cookies rather than `localStorage`. JavaScript cannot read them, so an XSS bug cannot trivially exfiltrate the session. Separate access and refresh secrets are used (`JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`), so short-lived access tokens can be paired with longer-lived refresh tokens.
 
-For example:
+### 7. Zod Validation at the Boundary
 
-```text
-User clicks URL
-      │
-      ▼
-Redirect immediately
-      │
-      ▼
-Kafka event
-      │
-      ▼
-Consumer
-      │
-      ▼
-Analytics database
-```
+Every incoming request body is validated by a Zod schema before it reaches a controller. Invalid input is rejected early with a clear error, and the validated types flow through to the service layer.
 
-The user gets their redirect immediately even though the analytics dashboard may update slightly later.
+### 8. Ownership Checks Through Authenticated Context
 
-This is a deliberate tradeoff:
+Delete and list operations derive the user from the authenticated request context, never from a user ID supplied by the client. A user can only list or delete URLs where `url.userId` matches the authenticated user, which prevents one user from deleting another's links.
 
-> Lower request latency in exchange for delayed analytical consistency.
+### 9. Nginx as the Single Entry Point
+
+Nginx fronts both the frontend and backend, so the browser talks to one origin. This simplifies cookie handling and CORS, and gives a single place to add TLS, rate limiting, and compression later.
+
+### 10. Observability from the Start
+
+Prometheus scrapes application metrics and Grafana visualises them: HTTP request counts, request rates, response latency, and general application performance. This makes cache effectiveness and slow endpoints visible rather than guessed at.
 
 ---
 
-# 19. Kubernetes
+## Data Model
 
-Once the application consists of multiple services and replicas, manually managing containers becomes painful.
+### PostgreSQL (via Prisma)
 
-Kubernetes can handle:
-
-* Container orchestration
-* Service discovery
-* Scaling
-* Health checks
-* Rolling deployments
-* Restarting failed containers
-* Resource management
-
-For example:
-
-```text
-Deployment
-     │
-     ├── API Pod
-     ├── API Pod
-     └── API Pod
+```
+User   registered accounts
+Url    shortened URL records, optionally owned by a user
 ```
 
-If one pod crashes:
+#### User
 
-```text
-API Pod
-   X
-   │
-   ▼
-Kubernetes
-   │
-   ▼
-New Pod
+| Field | Description |
+|---|---|
+| `id` | Unique user identifier (Primary Key) |
+| `email` | Unique email address |
+| `password` | Securely hashed password |
+| `createdAt` | Account creation timestamp |
+
+#### Url
+
+| Field | Description |
+|---|---|
+| `id` | Unique URL identifier (Primary Key) |
+| `originalUrl` | Destination URL |
+| `slug` | Unique short URL identifier |
+| `userId` | Foreign Key referencing User (nullable) |
+
+**Relationships**
+
+- One user can create many URLs (one-to-many).
+- A URL optionally belongs to a user. Anonymous URLs have `userId = null`.
+
+**Indexes and Constraints**
+
+- Unique constraint on `slug` to prevent collisions.
+- Foreign key from `Url.userId` to `User.id`.
+- Indexed fields support fast slug lookups and user-specific URL retrieval.
+
+### Redis
+
+```
+url:slug:<slug>   →   originalUrl
 ```
 
-The desired state is automatically restored.
+Holds only data that can be rebuilt from PostgreSQL.
 
 ---
 
-# 20. Performance Goals
+## API Reference
 
-The project focuses on minimizing latency on the redirect path.
+### URL Management
 
-The ideal flow is:
+| Method | Endpoint | Description | Auth |
+|---|---|---|---|
+| POST | `/api/urls` | Create a shortened URL | Optional |
+| GET | `/api/urls/mine` | Retrieve the authenticated user's URLs | Required |
+| DELETE | `/api/urls/:id` | Delete a shortened URL (owner only) | Required |
+| GET | `/api/urls/:slug` | Redirect to the original URL | No |
 
-```text
-Client
-  │
-  ▼
-Load Balancer
-  │
-  ▼
-API
-  │
-  ▼
-Redis
-  │
-  ▼
-Redirect
+### Authentication
+
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/api/auth/register` | Register a user |
+| POST | `/api/auth/login` | Authenticate and set cookies |
+| GET | `/api/auth/me` | Retrieve the authenticated user |
+| POST | `/api/auth/logout` | Clear auth cookies |
+
+### Example: Create a Short URL
+
+```bash
+curl -X POST http://localhost/api/urls \
+  -H "Content-Type: application/json" \
+  -d '{ "originalUrl": "https://example.com/some/very/long/path" }'
 ```
 
-rather than:
+### Example: Follow a Short URL
 
-```text
-Client
-  │
-  ▼
-Load Balancer
-  │
-  ▼
-API
-  │
-  ▼
-PostgreSQL
-  │
-  ▼
-Analytics
-  │
-  ▼
-Multiple queries
-  │
-  ▼
-Redirect
+```bash
+curl -i http://localhost/api/urls/qbvlgkpm
 ```
-
-The goal is to keep the critical path small and move non-critical work into asynchronous systems.
 
 ---
 
-# Technology
+## Getting Started
 
-| Category         | Technology                     |
-| ---------------- | ------------------------------ |
-| Frontend         | React + TypeScript             |
-| Backend          | Node.js + Express + TypeScript |
-| Validation       | Zod                            |
-| Authentication   | JWT                            |
-| Password Hashing | Argon2                         |
-| ORM              | Prisma                         |
-| Database         | PostgreSQL                     |
-| Cache            | Redis                          |
-| Message Broker   | Apache Kafka                   |
-| Reverse Proxy    | NGINX                          |
-| Containerization | Docker                         |
-| Orchestration    | Kubernetes                     |
-| Cloud            | AWS                            |
-| Monitoring       | Prometheus                     |
-| CI/CD            | GitHub Actions                 |
-| Monorepo         | Nx                             |
+### Prerequisites
 
----
+- Node.js 22+
+- Docker
+- Docker Compose
+- Git
 
-# Project Objectives
+### Setup
 
-The goal is to understand and implement the concepts behind a production-grade distributed backend:
+**1. Clone the repository**
 
-* Read-heavy system optimization
-* Caching
-* Cache invalidation
-* Cache stampede prevention
-* Distributed ID generation
-* Concurrency control
-* Database constraints
-* Asynchronous processing
-* Event-driven architecture
-* Kafka producers and consumers
-* Idempotency
-* Message delivery semantics
-* Stateless services
-* Horizontal scaling
-* Load balancing
-* Rate limiting
-* Fault tolerance
-* Graceful degradation
-* Observability
-* Eventual consistency
-* Database replication
-* Container orchestration
-* Cloud deployment
-
----
-
-# Why Build a URL Shortener?
-
-Because the application itself is deceptively simple.
-
-The basic implementation can be written in a few hours.
-
-The **distributed version** exposes a much deeper set of engineering problems:
-
-```text
-Simple CRUD
-     │
-     ▼
-High traffic
-     │
-     ▼
-Caching
-     │
-     ▼
-Concurrency
-     │
-     ▼
-Distributed instances
-     │
-     ▼
-Asynchronous events
-     │
-     ▼
-Failures
-     │
-     ▼
-Observability
-     │
-     ▼
-Scalability
+```bash
+git clone <repository-url>
+cd url-shortner
 ```
 
-That progression is the real purpose of the project.
+**2. Configure environment**
 
-The URL shortener is merely the battlefield. The actual subject is **distributed systems engineering**.
+```bash
+cp .env.example .env
+```
+
+Set the required variables:
+
+```env
+PORT=2000
+BASE_URL=http://localhost
+
+DATABASE_URL=postgresql://admin:admin_password@postgres:5432/url_shortener
+
+REDIS_URL=redis://redis:6379
+
+JWT_ACCESS_SECRET=your_access_secret
+JWT_REFRESH_SECRET=your_refresh_secret
+
+POSTGRES_USER=admin
+POSTGRES_PASSWORD=admin_password
+POSTGRES_DB=url_shortener
+```
+
+Use strong, unique values for the JWT secrets and database password anywhere outside local development. Configure any remaining variables required by your Docker Compose and monitoring setup.
+
+**3. Start the stack**
+
+```bash
+docker compose up --build
+```
+
+**4. Run database migrations**
+
+```bash
+cd backend
+npx prisma migrate dev
+npx prisma generate
+```
+
+**5. Access the services**
+
+| Service | URL |
+|---|---|
+| Frontend | http://localhost |
+| Backend | http://localhost:2000 |
+| Prometheus | http://localhost:9090 |
+| Grafana | http://localhost:3000 |
+
+Use the ports in your Docker Compose file if they differ.
+
+### Running Without Docker
+
+```bash
+# Terminal 1
+cd backend
+npm install
+npm run dev
+
+# Terminal 2
+cd frontend
+npm install
+npm run dev
+```
+
+PostgreSQL and Redis must be running, and your environment variables must point to them.
+
+### Stopping and Restarting
+
+```bash
+# Stop everything (data persists in Docker volumes)
+docker compose down
+
+# Restart
+docker compose up -d
+
+# Full reset (wipes all data)
+docker compose down -v && docker compose up -d --build
+```
+
+---
+
+## How to Verify It's Working
+
+**Check all services are up**
+
+```bash
+docker compose ps
+docker compose logs -f backend
+```
+
+**Create a short URL and follow it**
+
+```bash
+curl -X POST http://localhost/api/urls \
+  -H "Content-Type: application/json" \
+  -d '{ "originalUrl": "https://example.com" }'
+
+# Use the slug from the response
+curl -i http://localhost/api/urls/<slug>
+```
+
+You should receive a redirect response pointing at the original URL.
+
+**Verify the cache is working**
+
+```bash
+docker compose exec redis redis-cli
+
+# Inside redis-cli
+KEYS url:slug:*
+GET url:slug:<slug>
+```
+
+After the first redirect for a slug, its key should exist in Redis. Subsequent redirects for the same slug are served from the cache without touching PostgreSQL.
+
+**Verify the database**
+
+```bash
+docker compose exec postgres psql -U admin -d url_shortener \
+  -c 'SELECT slug, "originalUrl", "userId" FROM "Url" ORDER BY id DESC LIMIT 5;'
+```
+
+**Verify authentication**
+
+```bash
+# Register and log in, saving cookies
+curl -c cookies.txt -X POST http://localhost/api/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{ "email": "test@example.com", "password": "StrongPass123" }'
+
+# Authenticated request
+curl -b cookies.txt http://localhost/api/urls/mine
+```
+
+**Check monitoring**
+
+Open Prometheus at `http://localhost:9090` and confirm the backend target is `UP`, then open Grafana at `http://localhost:3000` to view request count, rate, and latency dashboards.
+
+---
+
+## Key Design Problems Solved
+
+### The Redirect Latency Problem
+
+Every redirect needs a slug-to-URL lookup, and doing that against PostgreSQL on every click would make the database the bottleneck.
+
+**Solution:** Cache-aside with Redis. Hot slugs are served from memory, and PostgreSQL only sees cache misses.
+
+### The Slug Collision Problem
+
+Two requests can pick the same slug at the same time, and an application-level "check if it exists, then insert" is racy.
+
+**Solution:** A unique constraint on `slug` in PostgreSQL makes the database the arbiter. A conflicting insert fails and the application handles it.
+
+### The Anonymous vs Registered User Problem
+
+Forcing signup before creating a link adds friction, but registered users still need to manage their links.
+
+**Solution:** A nullable `userId` foreign key and optional authentication on creation. Anonymous creation works out of the box, and logged-in users get ownership automatically.
+
+### The Authorisation Problem
+
+A client-supplied user ID or URL ID cannot be trusted for ownership decisions.
+
+**Solution:** Ownership is derived from the authenticated user in the request context, and delete operations verify `url.userId` against it before acting.
+
+### The Token Storage Problem
+
+Tokens in `localStorage` are exposed to any script running on the page.
+
+**Solution:** JWTs live in HTTP-only cookies, so client-side JavaScript cannot read them.
+
+---
+
+## Known Limitations and Future Work
+
+> Edit this list to reflect what your code actually does today. Being upfront about trade-offs reads well and shows engineering judgment.
+
+- **Single EC2 instance:** the current deployment is one host running Docker Compose, so it is not highly available. Horizontal scaling would mean running multiple backend instances behind a load balancer, with shared Redis and managed PostgreSQL.
+- **Cache invalidation:** deleting a URL should also evict its `url:slug:<slug>` key so deleted links stop redirecting. Setting a TTL on cached entries adds a safety net.
+- **Rate limiting:** public, unauthenticated creation can be abused. Rate limiting at Nginx or in Express middleware would address this.
+- **Click analytics:** redirect counts, referrers, and geography are not tracked yet. A queue (for example Kafka or BullMQ) would keep analytics writes off the redirect hot path.
+- **URL expiry:** links do not expire. An optional `expiresAt` field with TTL-aligned cache entries would support this.
+- **Slug generation at scale:** random slugs rely on collision retries. A counter-based approach with base62 encoding would remove retries at higher volumes.
+- **Open-redirect and malicious-link protection:** destination URLs could be validated against an allow-list of schemes and checked against a safe-browsing service.
+- **TLS:** HTTPS termination (for example Let's Encrypt with Nginx) should be enabled for production.
+
+---
+
+**Built to explore distributed systems, scalable backend architecture, caching strategies, and cloud-native application deployment.**

@@ -17,6 +17,7 @@ app.use(metricsMiddleware);
 //   console.log("REQUEST:", req.method, req.originalUrl);
 //   next();
 // });
+console.log("Current DATABASE URL:", env.DATABASE_URL);
 app.use("/api/chaos", chaosRoutes);
 app.use("/api/auth", authRoutes);
 app.use("/api/urls", urlRoutes);

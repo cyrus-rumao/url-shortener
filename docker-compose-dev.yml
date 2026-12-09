@@ -6,7 +6,7 @@ services:
     container_name: url-backend-dev
     restart: unless-stopped
     env_file:
-      - ./backend/.env
+      - .env
     environment:
       NODE_ENV: development
       PORT: 2000
@@ -42,6 +42,38 @@ services:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     depends_on:
       - backend
+  postgres:
+    image: postgres:18
+    container_name: url-postgres-dev
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "5431:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d url_shortener"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: url-redis-dev
+    restart: unless-stopped
+    ports:
+      - "6367:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
 
   grafana:
     image: grafana/grafana:latest
@@ -56,7 +88,24 @@ services:
     depends_on:
       - prometheus
     restart: unless-stopped
+
+  nginx:
+    image: nginx:alpine
+    container_name: url-nginx
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - backend
+    networks:
+      default:
+        aliases:
+          - cyrus.dev
+
 volumes:
   backend_node_modules:
   frontend_node_modules:
+  postgres_data:
+  redis_data:
   grafana_data:
